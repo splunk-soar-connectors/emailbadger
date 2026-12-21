@@ -67,6 +67,7 @@ ACTIONS = {
     "get job": "get_job",
     "get timeline": "get_timeline",
     "get evidence package": "get_evidence_package",
+    "make request": "make_request",
 }
 
 
@@ -259,7 +260,12 @@ class TestTheFeedAndTheActionApi:
             "record_block",
         ):
             assert _action(manifest, identifier)["read_only"] is False, identifier
-        for identifier in ("update_ticket", "report_ticket", "reanalyze"):
+        for identifier in (
+            "update_ticket",
+            "report_ticket",
+            "reanalyze",
+            "make_request",
+        ):
             assert _action(manifest, identifier)["read_only"] is False, identifier
         for identifier in (
             "get_verdict",
@@ -517,7 +523,11 @@ class TestTheTenantAndTheReason:
         """Each action resolves its tenant (and with it, its reason) through
         ``Run.target_tenant``, or its reason alone through ``Run.settle_reason``."""
         source = Path(app_module.__file__).read_text()
-        for identifier in TAKES_A_REASON | {"test_connectivity", "on_poll"}:
+        for identifier in TAKES_A_REASON | {
+            "test_connectivity",
+            "on_poll",
+            "make_request",
+        }:
             body = source.split(f"\ndef {identifier}(", 1)[1].split("\n@app.", 1)[0]
             assert "run.target_tenant(" in body or "run.settle_reason(" in body, (
                 identifier

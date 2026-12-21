@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .api import is_blank, whole_number
 from .consts import (
     CEF_TYPES,
     DEFAULT_EVENT_TYPES,
@@ -42,12 +43,42 @@ def event_types(configured: Any) -> str:
 
 
 def page_size(configured: Any) -> int:
-    """The asset's ``poll_page_size``, held to the feed's own 1 to 500."""
-    try:
-        size = int(configured or DEFAULT_PAGE_SIZE)
-    except (TypeError, ValueError):
-        size = DEFAULT_PAGE_SIZE
-    return max(1, min(size, MAX_PAGE_SIZE))
+    """The asset's ``poll_page_size``, or a ``ValueError`` when the feed would not take it.
+
+    Blank means the default. Anything else outside the feed's own whole numbers
+    from 1 to 500 is refused rather than adjusted, so the asset never polls at a
+    size other than the one it shows.
+    """
+    if is_blank(configured):
+        return DEFAULT_PAGE_SIZE
+    size = whole_number(configured)
+    if size is None or size > MAX_PAGE_SIZE:
+        raise ValueError(
+            f"poll_page_size must be a whole number from 1 to {MAX_PAGE_SIZE}, got {configured!r}"
+        )
+    return size
+
+
+def events_in(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """The page's events, or a ``ValueError`` when the page is not one.
+
+    An answer without a list of events is not an empty page: read as one, the
+    poll would report success and move past events it never saw. The blocks
+    ``container_for`` reads are checked too, so a page is judged whole before
+    any of it is saved.
+    """
+    events = payload.get("events")
+    if not isinstance(events, list):
+        raise ValueError("EmailBadger's event feed answered without a list of events")
+    for event in events:
+        if not isinstance(event, dict) or any(
+            not isinstance(event.get(block) or {}, dict)
+            for block in ("email", "verdict", "links", "tenant")
+        ):
+            raise ValueError("EmailBadger's event feed sent an event it cannot read")
+    if not isinstance(payload.get("next_cursor"), str | None):
+        raise ValueError("EmailBadger's event feed sent a cursor that is not text")
+    return events
 
 
 def container_for(event: dict[str, Any], label: str) -> dict[str, Any]:

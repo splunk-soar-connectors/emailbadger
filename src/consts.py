@@ -76,10 +76,15 @@ CEF_TYPES = {
     "fromEmail": ["email"],
     "toEmail": ["email"],
     "requestURL": ["url"],
+    "analysisUrl": ["url"],
     "destinationDnsDomain": ["domain"],
     "destinationAddress": ["ip"],
     "fileHash": ["hash"],
 }
+
+#: The largest whole number a ``float`` holds exactly. SOAR's ``numeric`` type is
+#: a float, and past this one record's id reads as its neighbour's.
+MAX_EXACT_INTEGER = 2**53 - 1
 
 #: Acting for a tenant. A Platform Admin's key names the customer tenant with
 #: this query parameter on every route that takes it; a key bound to one tenant

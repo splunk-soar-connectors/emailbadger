@@ -22,22 +22,39 @@ it does not know yet.
 Numeric ids are ``float`` parameters, as SOAR's ``numeric`` type arrives, and
 are judged as whole numbers inside the action: a ``5.7`` is refused with a
 message naming the parameter, where a stricter type would fail before the
-action could say which one.
+action could say which one. A number a ``float`` cannot hold exactly is refused
+before it becomes one, because afterwards it is another record's id.
 """
 
 from types import NoneType, UnionType
 from typing import Any, Union, get_args, get_origin
+from urllib.parse import urlsplit
 
-from pydantic import model_validator
-from soar_sdk.action_results import OutputField, PermissiveActionOutput
+from pydantic import ConfigDict, field_validator, model_validator
+from soar_sdk.action_results import (
+    MakeRequestOutput,
+    OutputField,
+    PermissiveActionOutput,
+)
 from soar_sdk.asset import AssetField, BaseAsset, FieldCategory
-from soar_sdk.params import Param, Params
+from soar_sdk.params import MakeRequestParams, Param, Params
 
-from .consts import BLOCK_TYPES, DEFAULT_EVENT_TYPES, DEFAULT_PAGE_SIZE, VERDICTS
+from .api import loses_precision
+from .consts import (
+    BLOCK_TYPES,
+    DEFAULT_EVENT_TYPES,
+    DEFAULT_PAGE_SIZE,
+    MAX_EXACT_INTEGER,
+    VERDICTS,
+)
 
 
 class Asset(BaseAsset):
     """The asset's configuration. A cleared numeric field is ``""``, which means "not set"."""
+
+    # A refused setting is reported with the setting's name, never with what
+    # was typed: pydantic would quote the whole configuration, key included.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -47,6 +64,12 @@ class Asset(BaseAsset):
     base_url: str = AssetField(
         description="EmailBadger base URL (e.g. https://emailbadger.example.com)"
     )
+
+    @field_validator("base_url")
+    @classmethod
+    def _base_url_is_a_server(cls, value: str) -> str:
+        return checked_base_url(value)
+
     api_key: str = AssetField(
         description="API key (eb_...). Enterprise tier or above.", sensitive=True
     )
@@ -102,6 +125,42 @@ KEY_DESCRIPTION = (
 )
 
 
+def checked_base_url(value: str) -> str:
+    """The base URL, or a ``ValueError`` saying what is wrong with it.
+
+    The API key goes to whatever this names, and every request path is appended
+    to it, so it must be a server's address and nothing more. A path is allowed,
+    for an EmailBadger behind a proxy's prefix. The value is not quoted back: it
+    may hold a password.
+    """
+    url = value.strip()
+    example = "for example https://emailbadger.example.com"
+    if not url:
+        raise ValueError(f"base_url is required, {example}")
+    if any(ch.isspace() or not ch.isprintable() or ch == "\\" for ch in url):
+        raise ValueError(
+            "base_url must not contain spaces, backslashes or control characters"
+        )
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError(f"base_url is not a valid URL, {example}") from None
+    if parts.scheme not in ("http", "https"):
+        raise ValueError(f"base_url must start with https:// or http://, {example}")
+    if not host or port == 0:
+        raise ValueError(f"base_url must name a server, {example}")
+    if "@" in parts.netloc:
+        raise ValueError(
+            "base_url must not contain a username or password; use the API key setting"
+        )
+    if "?" in url or "#" in url:
+        raise ValueError("base_url must not contain a query string or a fragment")
+    if any(part in (".", "..") for part in parts.path.split("/")):
+        raise ValueError("base_url must not contain '.' or '..' path segments")
+    return url
+
+
 def _base_type(annotation: Any) -> Any:
     """``float`` for ``float | None``, and so on; the annotation itself otherwise."""
     if get_origin(annotation) in (Union, UnionType):
@@ -118,7 +177,8 @@ def _blank_means_not_given(model: Any, values: Any) -> Any:
     counts: whitespace is refused, as it always was, because a playbook that
     renders a missing tenant as a space must not fall back to another tenant.
     A ``True`` in a numeric field would be read as 1, which for
-    ``target_tenant_id`` is a real tenant, so it is refused.
+    ``target_tenant_id`` is a real tenant, so it is refused. So is a number that
+    would change on becoming a ``float`` (see ``loses_precision``).
     """
     if not isinstance(values, dict):
         return values
@@ -133,6 +193,10 @@ def _blank_means_not_given(model: Any, values: Any) -> Any:
             values[key] = None
         elif base is float and isinstance(raw, bool):
             raise ValueError(f"{key} must be a number, got {raw!r}")
+        elif base is float and loses_precision(raw):
+            raise ValueError(
+                f"{key} must be a number SOAR can hold exactly (at most {MAX_EXACT_INTEGER}), got {raw!r}"
+            )
     return values
 
 
@@ -200,6 +264,9 @@ class DetonateFileSummary(Summary):
 
 
 class AnalyzeArchiveParams(EmailBadgerParams):
+    # A refusal of these parameters must not quote the password back.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     vault_id: str = Param(
         description="Vault ID of the .zip archive to submit",
         primary=True,
@@ -630,3 +697,46 @@ class GetEvidencePackageSummary(Summary):
     vault_id: str | None = OutputField(cef_types=["vault id"])
     size: int | None = None
     manifest_sha256: str | None = OutputField(cef_types=["sha256"])
+
+
+# -- make request -------------------------------------------------------------
+
+
+class RawRequestParams(MakeRequestParams):
+    """The SDK's own fields, with a cleared optional one meaning "not given"."""
+
+    # A refusal of these parameters must not quote the headers back.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    http_method: str = Param(
+        description="HTTP method",
+        value_list=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+    )
+    endpoint: str = Param(
+        description="Path on the asset's EmailBadger server, for example /api/v1/verdicts. A full URL is refused"
+    )
+    headers: str | None = Param(
+        description='Extra request headers, as a JSON object. For example {"Idempotency-Key": "block-1042"}. '
+        "The asset's API key is always the Authorization header. SOAR keeps these in its record of the run, so put no secret here"
+    )
+    query_parameters: str | None = Param(
+        description="Query parameters, as a JSON object or a query string such as key=value&key2=value2. "
+        "The asset's target_tenant_id is added unless this names one"
+    )
+    body: str | None = Param(description="Request body, as a JSON object")
+    timeout: int | None = Param(
+        description="Seconds to wait for the answer; blank means 30"
+    )
+    verify_ssl: bool | None = Param(
+        description="Verify the server's TLS certificate. The asset's setting can also turn this off",
+        default=True,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blank_means_not_given(cls, values: Any) -> Any:
+        return _blank_means_not_given(cls, values)
+
+
+class RawRequestOutput(MakeRequestOutput):
+    """The answer: ``status_code``, and ``response_body`` as text."""

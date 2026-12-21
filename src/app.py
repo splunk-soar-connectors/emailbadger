@@ -26,6 +26,9 @@ routes under ``/api/v1/emails/{email_id}/...``; ``record block`` is its sibling
 **Inbound** (EmailBadger tells SOAR): ``on poll`` reads the verdict event feed
 and saves one container per event (see ``feed.py``).
 
+``make request`` calls any other route on the asset's own server, for what no
+action covers (see ``raw_request.py``).
+
 How an action talks to EmailBadger, acts for a tenant and fails is in
 ``api.py``. This module is the actions' decisions.
 """
@@ -43,9 +46,10 @@ from soar_sdk.logging import getLogger
 from soar_sdk.models.container import Container
 from soar_sdk.params import OnPollParams
 
-from . import feed
+from . import feed, raw_request
 from .api import (
     NON_JSON,
+    NOT_AN_OBJECT,
     Run,
     error_parts,
     explain_status,
@@ -57,6 +61,7 @@ from .api import (
 from .consts import (
     BLOCK_TYPES,
     BLOCKS_PATH,
+    CALL_TIMEOUT_SECONDS,
     EMAIL_NOT_FOUND,
     EMAILS_PATH,
     EVENTS_PATH,
@@ -93,6 +98,8 @@ from .models import (
     GetVerdictOutput,
     GetVerdictParams,
     GetVerdictSummary,
+    RawRequestOutput,
+    RawRequestParams,
     ReanalyzeOutput,
     ReanalyzeParams,
     ReanalyzeSummary,
@@ -111,6 +118,10 @@ from .models import (
 
 
 logger = getLogger()
+
+#: How the upload route rejects a request that is authenticated, licensed and
+#: carries no file: 422 from its form validation, 400 from its own check.
+NO_FILE_STATUSES = (400, 422)
 
 #: The label a polled container gets when the asset's ingest settings name none.
 DEFAULT_CONTAINER_LABEL = "events"
@@ -153,8 +164,16 @@ def test_connectivity(soar: SOARClient, asset: Asset) -> None:
     asset's tenant goes with it: the route judges it before it looks for the
     file, so a tenant the key cannot act in fails here rather than on the first
     real action.
+
+    Only that rejection passes: a 400 or a 422. Anything else (a 403, a 405, a
+    500, a redirect to a login page) means the upload route never judged the
+    request, so the actions would not work either.
     """
     run = Run(soar, asset)
+    try:
+        feed.page_size(asset.poll_page_size)
+    except ValueError as exc:
+        raise ActionFailure(str(exc)) from None
     tenant, bad = run.target_tenant()
     if bad:
         raise ActionFailure(bad)
@@ -173,6 +192,7 @@ def test_connectivity(soar: SOARClient, asset: Asset) -> None:
             params=run.tenant_params(tenant),
             verify=run.verify,
             timeout=30,
+            allow_redirects=False,
         )
     except requests.exceptions.SSLError as exc:
         logger.progress("TLS verification failed")
@@ -189,7 +209,7 @@ def test_connectivity(soar: SOARClient, asset: Asset) -> None:
     if tenant_refusal(resp.status_code, payload):
         logger.progress("Test Connectivity Failed")
         raise ActionFailure(run.upload_failed(resp, tenant, payload).get_message())
-    if resp.status_code in (401, 402, 404, 429):
+    if resp.status_code not in NO_FILE_STATUSES:
         logger.progress("Test Connectivity Failed")
         raise ActionFailure(explain_status(resp.status_code))
     logger.progress("Test Connectivity Passed")
@@ -261,13 +281,17 @@ def analyze_email(
         payload = resp.json()
     except ValueError:
         return run.fail(NON_JSON)
+    if not isinstance(payload, dict):
+        return run.fail(NOT_AN_OBJECT)
 
     # A duplicate is a success, not an error: EmailBadger de-duplicates by
     # message id and returns the prior analysis. Treating it as a failure would
     # make this action unsafe to retry, which is exactly what a playbook does
     # after a transient timeout.
     if payload.get("status") == "duplicate":
-        existing = payload.get("existing_analysis", {}) or {}
+        existing = payload.get("existing_analysis") or {}
+        if not isinstance(existing, dict):
+            return run.fail(NOT_AN_OBJECT)
         payload = {
             "status": "duplicate",
             "message_id": payload.get("message_id"),
@@ -353,17 +377,22 @@ def analyze_archive(
     # one 4xx here that names its own remedy. Reporting it as "unexpected HTTP
     # 422" would send the analyst looking at the key or the licence instead of
     # the password.
-    if resp.status_code == 422 and payload.get("password_required"):
+    asked = payload if isinstance(payload, dict) else {}
+    if resp.status_code == 422 and asked.get("password_required"):
         return run.fail(
-            payload.get("message")
+            asked.get("message")
             or "The archive is password-protected — supply the password parameter."
         )
     if resp.status_code >= 400:
         return run.upload_failed(resp, tenant, payload)
+    if not isinstance(payload, dict):
+        return run.fail(NOT_AN_OBJECT)
 
     processed = payload.get("processed") or 0
     duplicates = payload.get("duplicates") or 0
     errors = payload.get("errors") or 0
+    if not all(isinstance(count, int) for count in (processed, duplicates, errors)):
+        return run.fail("EmailBadger's answer has counts that are not numbers.")
     run.update_summary(
         {
             "total_objects": processed + duplicates,
@@ -376,7 +405,10 @@ def analyze_archive(
     if processed == 0 and duplicates == 0 and errors:
         # Nothing was analysed. Naming the first failure gives the analyst
         # something to act on; the rest are in error_details.
-        first = (payload.get("error_details") or [{}])[0]
+        details = payload.get("error_details")
+        first = details[0] if isinstance(details, list) and details else {}
+        if not isinstance(first, dict):
+            first = {}
         run.add_data(payload)
         return run.fail(
             f"No emails were analysed ({errors} failed). First failure: "
@@ -569,7 +601,10 @@ def on_poll(
     """
     run = Run(soar, asset)
     types = feed.event_types(asset.poll_event_types)
-    size = feed.page_size(asset.poll_page_size)
+    try:
+        size = feed.page_size(asset.poll_page_size)
+    except ValueError as exc:
+        raise ActionFailure(str(exc)) from None
     label = _container_label()
 
     remaining = None
@@ -643,7 +678,10 @@ def on_poll(
         if not isinstance(payload, dict):
             raise ActionFailure(NON_JSON)
 
-        events = payload.get("events") or []
+        try:
+            events = feed.events_in(payload)
+        except ValueError as exc:
+            raise ActionFailure(f"{exc}. Nothing from it was ingested.") from None
         for event in events:
             yield Container(**feed.container_for(event, label))
         seen += len(events)
@@ -753,7 +791,13 @@ def set_verdict(
         if payload.get("previous"):
             message += f" (was {payload['previous']})"
     else:
-        message = f"Verdict on email {email_id} already {payload.get('current')}; nothing changed"
+        message = f"Verdict on email {email_id} is still {payload.get('current')}; nothing changed"
+        if verdict == "benign":
+            # The server withdraws a mark and re-judges; it never forces Clean, so
+            # an unmarked email that scores Suspicious stays Suspicious.
+            message += (
+                ". benign withdraws an earlier mark; it does not force a clean verdict"
+            )
     if was_replayed:
         message += ". Replayed from an identical request within the last 24 hours"
     return run.succeed(SetVerdictOutput(**payload), message, SetVerdictSummary)
@@ -993,6 +1037,12 @@ def update_ticket(
     ticket_id = _text(params.ticket_id)
     if not system or not ticket_id:
         return run.fail("system and ticket_id are required")
+    # The HTTP client resolves dot segments, so "a/../../jira/OTHER" would
+    # update a different ticket from the one this action names.
+    if any(part in (".", "..") for part in (system, *ticket_id.split("/"))):
+        return run.fail(
+            "system and ticket_id must not contain '.' or '..' as a path segment"
+        )
 
     body = {}
     for field in ("status", "ticket_url", "opened_at"):
@@ -1477,6 +1527,75 @@ def get_evidence_package(
         f"Evidence package for email {email_id} saved to the vault ({record['size']} bytes)",
         GetEvidencePackageSummary,
     )
+
+
+# -- make request -------------------------------------------------------------
+
+
+@app.make_request()
+def make_request(
+    params: RawRequestParams, soar: SOARClient, asset: Asset
+) -> RawRequestOutput:
+    """Call any EmailBadger API endpoint with this asset's API key, for what no other action covers"""
+    # The docstring is the description SOAR shows, so the rest is here. The
+    # request stays on the asset's server: the endpoint is a path, a redirect is
+    # not followed, and the caller cannot replace the key. The asset's tenant
+    # and reason go as on every action, unless the request names its own.
+    run = Run(soar, asset, params)
+    try:
+        method = raw_request.method_of(params.http_method)
+        path = raw_request.path_of(params.endpoint)
+        query = raw_request.query_of(params.query_parameters)
+        body = raw_request.body_of(params.body)
+    except ValueError as exc:
+        return run.fail(str(exc))
+    try:
+        headers = raw_request.headers_of(params.headers)
+    except ValueError as exc:
+        # What was refused may be a credential, so the result does not keep it.
+        run.param.pop("headers", None)
+        return run.fail(str(exc))
+    timeout = CALL_TIMEOUT_SECONDS if params.timeout is None else params.timeout
+    if timeout <= 0:
+        return run.fail("timeout must be a positive number of seconds")
+
+    if raw_request.names_a_tenant(query):
+        tenant, bad = None, run.settle_reason()
+    else:
+        tenant, bad = run.target_tenant()
+    if bad:
+        return run.fail(bad)
+    if raw_request.names_a_reason(headers):
+        run.reason = None
+    run.verify = run.verify and params.verify_ssl is not False
+
+    sent = {} if body is None else {"json": body}
+    resp, payload, unreachable = run.call(
+        method,
+        path,
+        headers=headers,
+        timeout=timeout,
+        params=run.tenant_params(tenant, query),
+        allow_redirects=False,
+        **sent,
+    )
+    if unreachable:
+        return run.fail(unreachable)
+    output = RawRequestOutput(
+        status_code=resp.status_code, response_body=raw_request.text_of(resp)
+    )
+    run.add_data(output.model_dump(by_alias=True))
+    if resp.status_code >= 400:
+        return run.action_failed(resp, payload, path, tenant=tenant)
+    if resp.status_code >= 300:
+        return run.fail(
+            f"EmailBadger answered {resp.status_code}, a redirect, which this action does not follow"
+        )
+    result = ActionResult(
+        True, f"{method} {path} answered {resp.status_code}", param=run.param
+    )
+    result.add_data(run.data[0])
+    return result
 
 
 if __name__ == "__main__":

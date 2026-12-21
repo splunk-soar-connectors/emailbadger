@@ -37,6 +37,7 @@ tenant can need one too.
 from __future__ import annotations
 
 import json
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -46,6 +47,7 @@ from soar_sdk.logging import getLogger
 from .consts import (
     CALL_TIMEOUT_SECONDS,
     EMAIL_NOT_FOUND,
+    MAX_EXACT_INTEGER,
     REASON_HEADER,
     REASON_MAX_CHARS,
     REASON_MIN_CHARS,
@@ -68,6 +70,35 @@ if TYPE_CHECKING:
 logger = getLogger()
 
 NON_JSON = "EmailBadger returned a non-JSON response"
+NOT_AN_OBJECT = "EmailBadger returned JSON that is not the answer this action reads"
+
+
+def _decimal(raw: Any) -> Decimal | None:
+    """``raw`` exactly as written, or ``None`` when it is not a finite number."""
+    if isinstance(raw, bool):
+        return None
+    if not isinstance(raw, int | float):
+        raw = str(raw if raw is not None else "").strip()
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() else None
+
+
+def loses_precision(raw: Any) -> bool:
+    """Whether ``raw`` read as a ``float`` could name a different whole number.
+
+    ``9007199254740993`` becomes ``...992``, and ``5.0000000000000001`` becomes
+    ``5``: each would act on a record nobody named. A plain ``5.7`` keeps its
+    fraction, so the action refuses it itself.
+    """
+    value = _decimal(raw)
+    if value is None:
+        return False
+    if abs(value) > MAX_EXACT_INTEGER:
+        return True
+    return float(value).is_integer() and value != value.to_integral_value()
 
 
 def whole_number(raw: Any) -> int | None:
@@ -75,29 +106,28 @@ def whole_number(raw: Any) -> int | None:
 
     SOAR hands a numeric field over as an int or a float (``5.0``), a playbook
     as a string. Anything that is not a whole number is ``None``, because a
-    truncated ``5.7`` would act on record 5.
+    truncated ``5.7`` would act on record 5. So is one too large for a float
+    to hold exactly, which may already be a neighbour of the id that was meant.
     """
-    if isinstance(raw, bool):
+    value = _decimal(raw)
+    if value is None or not 0 < value <= MAX_EXACT_INTEGER:
         return None
-    if isinstance(raw, int):
-        number = raw
-    elif isinstance(raw, float):
-        if not raw.is_integer():
-            return None
-        number = int(raw)
-    else:
-        text = str(raw if raw is not None else "").strip()
-        if text.isdigit():
-            number = int(text)
-        else:
-            try:
-                value = float(text)
-            except ValueError:
-                return None
-            if not value.is_integer():
-                return None
-            number = int(value)
-    return number if number > 0 else None
+    return int(value) if value == value.to_integral_value() else None
+
+
+def without_secrets(params: Params) -> dict[str, Any]:
+    """The parameters an action result may carry: all but those marked sensitive.
+
+    SOAR stores a result's parameters in clear and shows them to anyone who can
+    open the run, so an archive's password is left out of them.
+    """
+    secret = {
+        name
+        for name, field in type(params).model_fields.items()
+        if isinstance(field.json_schema_extra, dict)
+        and field.json_schema_extra.get("sensitive")
+    }
+    return params.model_dump(exclude=secret)
 
 
 def is_blank(value: Any) -> bool:
@@ -204,6 +234,8 @@ def explain_status(status_code: int) -> str:
         )
     if status_code == 429:
         return "Rate limited by EmailBadger. Retry with backoff."
+    if status_code == 503:
+        return "EmailBadger is busy (HTTP 503): it is running as many analyses as it allows at once, or is briefly unavailable. Retry shortly."
     return f"Unexpected HTTP {status_code} from EmailBadger."
 
 
@@ -220,6 +252,8 @@ def explain_action_error(
     """
     code, detail, request_id = error_parts(payload)
     status = resp.status_code
+    # ``make request`` and ``get job`` know no email id, so the message names none.
+    named = "The email" if email_id is None else f"Email {email_id}"
     if status == 401:
         message = "Authentication failed — the API key is wrong, revoked, or disabled."
     elif status == 402:
@@ -229,7 +263,7 @@ def explain_action_error(
     elif status == 403:
         message = f"EmailBadger refused the request: {detail or 'forbidden'}."
     elif status == 404 and (code == "not_found" or detail == EMAIL_NOT_FOUND):
-        if detail == EMAIL_NOT_FOUND:
+        if detail == EMAIL_NOT_FOUND and email_id is not None:
             message = (
                 f"No email with id {email_id} is visible to this API key's user. It was not "
                 "submitted, it was re-analysed under a new id, or it belongs to a user this key "
@@ -242,7 +276,7 @@ def explain_action_error(
     elif status == 404:
         message = f"This EmailBadger deployment does not serve {path}. It needs a release that includes it, on Enterprise tier or above."
     elif status == 409 and code == "verdict_not_rendered":
-        message = f"Email {email_id} has no verdict or risk score yet (its analysis has not finished). Retry once get verdict answers."
+        message = f"{named} has no verdict or risk score yet (its analysis has not finished). Retry once get verdict answers."
     elif status == 409 and code == "idempotency_in_progress":
         message = "An identical request is still being processed. Retry shortly."
     elif status == 409 and code == "idempotency_conflict":
@@ -251,7 +285,7 @@ def explain_action_error(
         message = f"EmailBadger reports a conflict: {detail or code}."
     elif status == 410 and code == "source_unavailable":
         message = (
-            f"Email {email_id}'s stored source file is gone (retention removed it, or it was "
+            f"{named}'s stored source file is gone (retention removed it, or it was "
             "never kept), so there is nothing to re-analyse and nothing was queued. Upload the "
             "email again instead."
         )
@@ -289,6 +323,8 @@ class Run:
 
     An action ends with :meth:`succeed` or :meth:`fail`. A success is the
     action's typed output, with the summary and message set on the SOAR client.
+    The SDK would put every parameter in that result, so an action that takes a
+    secret builds its own, without it.
     A failure is an ``ActionResult`` rather than an ``ActionFailure``, because a
     failed action still carries a summary a playbook branches on
     (``summary.refusal``, ``summary.target_tenant_id``), and an exception
@@ -301,7 +337,9 @@ class Run:
         self.soar = soar
         self.asset = asset
         self.params = params
-        self.param: dict[str, Any] = params.model_dump() if params is not None else {}
+        self.param: dict[str, Any] = (
+            without_secrets(params) if params is not None else {}
+        )
         self.summary: dict[str, Any] = {}
         self.data: list[dict[str, Any]] = []
         # rstrip: an operator pasting a URL with a trailing slash would
@@ -322,8 +360,17 @@ class Run:
 
     def succeed(
         self, output: ActionOutput, message: str, summary_cls: type[ActionOutput]
-    ) -> ActionOutput:
-        self.soar.set_summary(summary_cls(**self.summary))
+    ) -> ActionOutput | ActionResult:
+        summary = summary_cls(**self.summary)
+        if (
+            self.params is not None
+            and self.param.keys() != self.params.model_dump().keys()
+        ):
+            result = ActionResult(True, message, param=self.param)
+            result.add_data(output.model_dump(by_alias=True))
+            result.set_summary(summary.model_dump(by_alias=True))
+            return result
+        self.soar.set_summary(summary)
         self.soar.set_message(message)
         return output
 

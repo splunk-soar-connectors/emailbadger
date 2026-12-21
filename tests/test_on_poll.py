@@ -75,7 +75,7 @@ class TestTheRequest:
 
     def test_types_and_page_size_come_from_the_asset(self, eb, http):
         eb.config["poll_event_types"] = " verdict.changed, verdicts.bulk_rescored ,"
-        eb.config["poll_page_size"] = 5000
+        eb.config["poll_page_size"] = 500
         calls = http((200, page([], cursor(0))))
         _poll(eb)
 

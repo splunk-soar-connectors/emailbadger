@@ -80,7 +80,11 @@ tenant refusal, a 4xx with a body reachable and authenticated. A GET would
 answer 405 for all of them and prove only that a server answered. The
 asset's tenant goes with it: the route judges it before it looks for the
 file, so a tenant the key cannot act in fails here rather than on the first
-real action. <br>
+real action.
+
+Only that rejection passes: a 400 or a 422. Anything else (a 403, a 405, a
+500, a redirect to a login page) means the upload route never judged the
+request, so the actions would not work either. <br>
 [detonate file](#action-detonate-file) - Submit an .eml from the vault to EmailBadger and return its verdict <br>
 [analyze archive](#action-analyze-archive) - Submit a .zip of .eml/.msg files from the vault and return a verdict for each <br>
 [get verdict](#action-get-verdict) - Read the current verdict on an email already submitted to EmailBadger <br>
@@ -113,7 +117,8 @@ are the asset's. <br>
 [reanalyze](#action-reanalyze) - DESTRUCTIVE: re-run the analysis of an email from its stored source. Deletes the existing analysis and returns the id of the job that replaces it <br>
 [get job](#action-get-job) - Read a job this asset queued, such as a re-analysis: its status and, once settled, the old and new email id, score and verdict <br>
 [get timeline](#action-get-timeline) - Read the forensic timeline of an email <br>
-[get evidence package](#action-get-evidence-package) - Download the sealed evidence package of an email into the vault
+[get evidence package](#action-get-evidence-package) - Download the sealed evidence package of an email into the vault <br>
+[make request](#action-make-request) - Call any EmailBadger API endpoint with this asset's API key, for what no other action covers
 
 ## action: 'test connectivity'
 
@@ -126,6 +131,10 @@ answer 405 for all of them and prove only that a server answered. The
 asset's tenant goes with it: the route judges it before it looks for the
 file, so a tenant the key cannot act in fails here rather than on the first
 real action.
+
+Only that rejection passes: a 400 or a 422. Anything else (a 403, a 405, a
+500, a redirect to a login page) means the upload route never judged the
+request, so the actions would not work either.
 
 Type: **test** <br>
 Read only: **True**
@@ -737,6 +746,45 @@ action_result.summary.refusal | string | | tenant_not_separated tenant_not_own t
 action_result.summary.vault_id | string | `vault id` | |
 action_result.summary.size | numeric | | |
 action_result.summary.manifest_sha256 | string | `sha256` | |
+summary.total_objects | numeric | | 1 |
+summary.total_objects_successful | numeric | | 1 |
+
+## action: 'make request'
+
+Call any EmailBadger API endpoint with this asset's API key, for what no other action covers
+
+Type: **generic** <br>
+Read only: **False**
+
+'make request' action for the app. Used to handle arbitrary HTTP requests with the app's asset
+
+#### Action Parameters
+
+PARAMETER | REQUIRED | DESCRIPTION | TYPE | CONTAINS
+--------- | -------- | ----------- | ---- | --------
+**http_method** | required | HTTP method | string | |
+**endpoint** | required | Path on the asset's EmailBadger server, for example /api/v1/verdicts. A full URL is refused | string | |
+**headers** | optional | Extra request headers, as a JSON object. For example {"Idempotency-Key": "block-1042"}. The asset's API key is always the Authorization header. SOAR keeps these in its record of the run, so put no secret here | string | |
+**query_parameters** | optional | Query parameters, as a JSON object or a query string such as key=value&key2=value2. The asset's target_tenant_id is added unless this names one | string | |
+**body** | optional | Request body, as a JSON object | string | |
+**timeout** | optional | Seconds to wait for the answer; blank means 30 | numeric | |
+**verify_ssl** | optional | Verify the server's TLS certificate. The asset's setting can also turn this off | boolean | |
+
+#### Action Output
+
+DATA PATH | TYPE | CONTAINS | EXAMPLE VALUES
+--------- | ---- | -------- | --------------
+action_result.status | string | | success failure |
+action_result.message | string | | |
+action_result.parameter.http_method | string | | |
+action_result.parameter.endpoint | string | | |
+action_result.parameter.headers | string | | |
+action_result.parameter.query_parameters | string | | |
+action_result.parameter.body | string | | |
+action_result.parameter.timeout | numeric | | |
+action_result.parameter.verify_ssl | boolean | | |
+action_result.data.\*.status_code | numeric | | 200 404 500 |
+action_result.data.\*.response_body | string | | {"key": "value"} |
 summary.total_objects | numeric | | 1 |
 summary.total_objects_successful | numeric | | 1 |
 

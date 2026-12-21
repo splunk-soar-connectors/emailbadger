@@ -159,6 +159,13 @@ class TestTheAnswer:
         assert result.status is APP_SUCCESS
         assert result.summary["changed"] is False
         assert "nothing changed" in result.message
+        assert "benign" not in result.message
+
+    def test_benign_that_changes_nothing_says_why(self, eb, http):
+        http((200, {**VERDICT_UNCHANGED, "current": "Suspicious"}))
+        result = _run(eb, verdict="benign")
+        assert "is still Suspicious; nothing changed" in result.message
+        assert "does not force a clean verdict" in result.message
 
     def test_a_replayed_answer_is_marked_as_one(self, eb, http):
         """The retry after a timeout: EmailBadger answers from its 24-hour
