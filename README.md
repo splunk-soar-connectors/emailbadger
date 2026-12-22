@@ -1,7 +1,7 @@
 # EmailBadger
 
 Publisher: EmailBadger, LLC <br>
-Connector Version: 0.8.0 <br>
+Connector Version: 1.0.0 <br>
 Product Vendor: EmailBadger <br>
 Product Name: EmailBadger <br>
 Minimum Product Version: 7.0.0

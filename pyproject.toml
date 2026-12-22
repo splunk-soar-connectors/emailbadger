@@ -1,6 +1,6 @@
 [project]
 name = "emailbadger"
-version = "0.8.0"
+version = "1.0.0"
 description = "Submit suspicious email to EmailBadger for analysis and read back its verdict."
 license = "Copyright (c) 2026 EmailBadger, LLC"
 requires-python = ">=3.13, <3.16, !=3.14.*"
